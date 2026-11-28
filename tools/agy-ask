@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""忠诚反对党接入：首相在 Antigravity 里开质询、追加、读回 Gemini 的回复和修正案摘要。
+
+  agy-ask open [--title 标题] [--wait] <目录> "质询内容或事实底稿"   新开一场，打印会话ID
+  agy-ask send [--wait] <会话ID> "追加内容"
+  agy-ask wait <会话ID>          等它答完，打印最后一条回复
+  agy-ask read [--all] <会话ID>  打印最后一条回复；--all 打印全部对话
+  agy-ask summary [--waived] <会话ID>
+                                 打印君主讨论后的《修正案摘要》。君主还没在 Antigravity 里发过言就拒绝；
+                                 只有君主在对话里明确说不去讨论时，才加 --waived。
+  agy-ask list                   最近的会话
+内容写 - 表示从标准输入读。需要 Antigravity 开着。模型锁定 gemini-4-neon-xhigh，可用 AGY_MODEL 改；答完会核对实际答话模型。
+"""
+import glob, json, os, re, subprocess, sys, time, urllib.request
+
+MODEL = os.environ.get("AGY_MODEL", "gemini-4-neon-xhigh")  # 必须用 modelId；内部编号会被静默忽略
+AGENTAPI = os.path.expanduser("~/.gemini/antigravity/bin/agentapi")
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def hub():
+    live = []
+    for f in glob.glob(os.path.expanduser("~/.gemini/antigravity/daemon/hub_*.json")):
+        d = json.load(open(f))
+        try:
+            os.kill(d["pid"], 0)
+        except OSError:
+            continue
+        live.append((os.path.getmtime(f), d))
+    if not live:
+        die("Antigravity 没开：请先打开 Antigravity 再试。")
+    d = max(live, key=lambda x: x[0])[1]
+    return f"127.0.0.1:{d['httpPort']}", d["csrfToken"]
+
+
+def rpc(service, method, body):
+    addr, token = hub()
+    hdr = "x-antigravity-csrf-token" if service.startswith("product.") else "x-codeium-csrf-token"
+    req = urllib.request.Request(f"http://{addr}/{service}/{method}", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json", hdr: token})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+
+
+def ls(method, body):
+    return rpc("exa.language_server_pb.LanguageServerService", method, body)
+
+
+def model_configs():
+    found = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            if "modelId" in o and isinstance(o.get("modelOrAlias"), dict):
+                found[o["modelId"]] = o["modelOrAlias"].get("model")
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(ls("GetCascadeModelConfigData", {}))
+    return found
+
+
+def model_id():
+    if MODEL not in model_configs():
+        die(f"Antigravity 里没有模型 {MODEL}，可选：{', '.join(sorted(model_configs()))}")
+    return MODEL
+
+
+def check_model(cid):
+    """防静默降级：确认实际答话的就是要求的模型。"""
+    want = model_configs().get(MODEL)
+    got = {s["metadata"].get("generatorModel") for s in steps(cid)
+           if s.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"} - {None}
+    if want and got and got != {want}:
+        die(f"警告：要求 {MODEL}（{want}），实际答话模型是 {', '.join(got)}。")
+
+
+def agentapi(*args):
+    addr, token = hub()
+    env = dict(os.environ, ANTIGRAVITY_LS_ADDRESS=addr, ANTIGRAVITY_CSRF_TOKEN=token)
+    out = subprocess.run([AGENTAPI, *args], env=env, capture_output=True, text=True)
+    try:
+        d = json.loads(out.stdout)
+    except ValueError:
+        die(out.stdout + out.stderr)
+    if "error" in d:
+        die(f"Antigravity 报错：{d['error']}")
+    return d["response"]
+
+
+def steps(cid):
+    return ls("GetCascadeTrajectorySteps", {"cascadeId": cid}).get("steps", [])
+
+
+PM_MARK = "【首相"  # 首相发的每条消息都以此开头；其余用户发言就是君主的
+
+
+def turns(cid):
+    for s in steps(cid):
+        if s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+            text = s["userInput"].get("userResponse", "")
+            yield ("首相" if text.startswith(PM_MARK) else "君主"), text
+        elif s.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            text = s["plannerResponse"].get("modifiedResponse") or s["plannerResponse"].get("response", "")
+            if text.strip():
+                yield "反对党", text
+
+
+def last_reply(cid):
+    replies = [t for who, t in turns(cid) if who == "反对党"]
+    return replies[-1] if replies else ""
+
+
+def wait(cid, timeout=3600):
+    time.sleep(3)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = rpc("product.v1.ConversationService", "GetConversation", {"conversationId": cid})
+        if st.get("state", {}).get("runState") == "RUN_STATE_IDLE":
+            check_model(cid)
+            return last_reply(cid)
+        time.sleep(5)
+    die(f"等了 {timeout} 秒还没答完：agy-ask read {cid}")
+
+
+def text_arg(s):
+    return sys.stdin.read() if s == "-" else s
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, rest = argv[0], argv[1:]
+    flags = {a for a in rest if a in ("--wait", "--all", "--waived")}
+    rest = [a for a in rest if a not in flags]
+    title = None
+    if "--title" in rest:
+        i = rest.index("--title")
+        title = rest[i + 1]
+        del rest[i:i + 2]
+
+    if cmd == "open":
+        if len(rest) != 2:
+            die(__doc__)
+        d = os.path.abspath(rest[0])
+        if not os.path.isdir(d):
+            die(f"目录不存在：{d}")
+        brief = text_arg(rest[1])
+        if "修正案摘要" in brief:
+            die("开场底稿里不要索要《修正案摘要》：摘要要等君主和反对党讨论完才写。删掉这句再开。")
+        body = (f"【首相开启的质询】相关目录：{d}（只读，按 ~/.gemini/GEMINI.md 的反对党规程办事）\n"
+                "这是开场：先独立给出你的方案。君主随后会来这里和你讨论；讨论结束前不要写《修正案摘要》。\n\n"
+                + brief)
+        args = ["new-conversation", f"--model={model_id()}"]
+        args += [f"--title={title}"] if title else []
+        cid = agentapi(*args, body)["newConversation"]["conversationId"]
+        print(f"会话ID：{cid}")
+        if "--wait" in flags:
+            print(wait(cid))
+    elif cmd == "send":
+        if len(rest) != 2:
+            die(__doc__)
+        agentapi("send-message", rest[0], "【首相】" + text_arg(rest[1]))
+        if "--wait" in flags:
+            print(wait(rest[0]))
+    elif cmd == "wait":
+        print(wait(rest[0]))
+    elif cmd == "read":
+        if "--all" in flags:
+            for who, t in turns(rest[0]):
+                print(f"―― {who}\n{t}\n")
+        else:
+            print(last_reply(rest[0]))
+    elif cmd == "summary":
+        ts = list(turns(rest[0]))
+        monarch = [i for i, (who, _) in enumerate(ts) if who == "君主"]
+        if not monarch and "--waived" not in flags:
+            die("君主还没在 Antigravity 里和反对党讨论过。开完质询要停下来等君主讨论完再读摘要；"
+                "只有君主在对话里明确说不去讨论时，才加 --waived。")
+        start = monarch[0] if monarch else 0
+        for _, t in reversed([x for x in ts[start:] if x[0] == "反对党"]):
+            m = re.search(r"《?修正案摘要》?[\s\S]*", t)
+            if m:
+                print(m.group(0).strip())
+                return
+        die("还没有修正案摘要：讨论可能还没结束。")
+    elif cmd == "list":
+        for c in rpc("product.v1.ConversationService", "ListConversations", {}).get("conversations", [])[:20]:
+            print(c["id"], c.get("state", {}).get("runState", ""), c.get("annotations", {}).get("title", ""))
+    else:
+        die(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

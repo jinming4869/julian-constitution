@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""核对三份规程：总纲逐字相同，三家的全局规则入口都链接到 ~/.config/constitution/。
+不一致时退出码 2，并写明该怎么改（Claude Code 的钩子会把这段话转给首相）。
+带 --hook 时从标准输入读钩子数据，只在改动的是规程文件时才核对。"""
+import json, os, sys
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(HOME, ".config/constitution")
+FILES = ["CLAUDE.md", "CODEX.md", "GEMINI.md"]
+LINKS = {
+    os.path.join(HOME, ".claude/CLAUDE.md"): "CLAUDE.md",
+    os.path.join(HOME, ".codex/AGENTS.md"): "CODEX.md",
+    os.path.join(HOME, ".gemini/GEMINI.md"): "GEMINI.md",
+}
+START, END = "<!-- 总纲·开始", "<!-- 总纲·结束 -->"
+
+
+def block(path):
+    t = open(path, encoding="utf-8").read()
+    i, j = t.find(START), t.find(END)
+    if i < 0 or j < 0 or t.count(START) != 1 or t.count(END) != 1:
+        return None
+    return t[i:j + len(END)]
+
+
+def main():
+    if "--hook" in sys.argv:
+        try:
+            p = json.load(sys.stdin).get("tool_input", {}).get("file_path", "")
+        except ValueError:
+            return 0
+        targets = {os.path.realpath(os.path.join(DIR, f)) for f in FILES} | set(LINKS)
+        if os.path.realpath(p) not in targets and p not in targets:
+            return 0
+
+    errs = []
+    blocks = {}
+    for f in FILES:
+        p = os.path.join(DIR, f)
+        if not os.path.exists(p):
+            errs.append(f"缺少 {p}")
+            continue
+        b = block(p)
+        if b is None:
+            errs.append(f"{f} 里没有恰好一段“{START} … {END}”总纲")
+        else:
+            blocks[f] = b
+    if len(set(blocks.values())) > 1:
+        base = blocks.get("CLAUDE.md") or next(iter(blocks.values()))
+        diff = [f for f, b in blocks.items() if b != base]
+        errs.append(f"总纲三份不一致：{', '.join(diff)} 与 CLAUDE.md 不同。改总纲要三份一起改成逐字相同。")
+    for link, f in LINKS.items():
+        want = os.path.join(DIR, f)
+        if not os.path.islink(link) or os.path.realpath(link) != os.path.realpath(want):
+            errs.append(f"{link} 应是指向 {want} 的链接")
+    if errs:
+        print("宪法核对未通过：\n- " + "\n- ".join(errs), file=sys.stderr)
+        return 2
+    if "--hook" not in sys.argv:
+        print("宪法核对通过：总纲三份一致，三家入口链接正确。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

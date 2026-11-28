@@ -1,0 +1,49 @@
+#!/bin/bash
+# 白厅派活：首相（Claude Code）把执行令交给 Codex，放后台跑。
+#   codex-worker --title 事由 [--name 名字] <工作目录> "执行令"          执行（GPT-6.2 Astra）
+#   codex-worker --audit --title 事由 [--name 名字] <工作目录> "审什么"  审计复算（GPT-6.2 Sol）
+#   codex-worker --resume <名字> "追加指令"                              同一会话里追加或纠偏
+#   codex-worker --list | --log <名字> | --result <名字> | --stop <名字>
+# 过程透明修正法：每道执行令都是 Codex 软件侧边栏“白厅”分组里的一场会话，标题“白厅｜事由”，君主随时可看。
+# 执行令也可以用 - 从标准输入读。底层是 ~/.claude/skills/codex-subagent。
+set -euo pipefail
+CS=(node "$HOME/.claude/skills/codex-subagent/bin/codex-subagent.mjs")
+EXEC_MODEL=gpt-6.2-astra
+AUDIT_MODEL=gpt-6.2-sol
+SECTION=白厅
+
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+text_of() { if [ "$1" = "-" ]; then cat; else printf '%s' "$1"; fi; }
+
+[ $# -ge 1 ] || usage
+case "$1" in
+  --list)   exec "${CS[@]}" list ;;
+  --log|--result|--stop)
+    [ $# -eq 2 ] || usage
+    exec "${CS[@]}" "${1#--}" "$2" ;;
+  --resume)
+    [ $# -eq 3 ] || usage
+    text_of "$3" | CS_THREAD_MEMORY=disabled exec "${CS[@]}" send "$2" - ;;
+esac
+
+role=(); model=$EXEC_MODEL; kind=exec; prefix=白厅; name=""; title=""
+while [ $# -gt 2 ]; do
+  case "$1" in
+    --audit) role=(--role auditor); model=$AUDIT_MODEL; kind=audit; prefix=白厅审计; shift ;;
+    --name)  name=$2; shift 2 ;;
+    --title) title=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[ $# -eq 2 ] || usage
+if [ -z "$title" ]; then
+  echo "缺 --title：给这道执行令写一个君主看得懂的中文事由（例如 --title \"重算主样本回归\"），它会成为 Codex 软件里“白厅”分组中的会话标题。" >&2
+  exit 2
+fi
+dir=$(cd "$1" && pwd)
+task=$(text_of "$2")
+[ -n "$name" ] || name="$kind-$(date +%m%d-%H%M%S)"
+
+printf '%s' "$task" | CS_THREAD_NAME="$prefix｜$title" CS_THREAD_SECTION="$SECTION" CS_THREAD_MEMORY=disabled exec "${CS[@]}" start --name "$name" \
+  --description "$title" \
+  --cwd "$dir" --mode bypassPermissions --model "$model" ${role[@]+"${role[@]}"} -
