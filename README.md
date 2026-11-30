@@ -1,5 +1,7 @@
 # 朱利安宪制与治权法（2026）
 
+[![朱利安宪制与治权法（2026）：君主 Julian、首相 Claude、白厅文官 Codex、忠诚反对党 Gemini 的分工图](social.png)](https://jinming4869.github.io/julian-constitution/)
+
 *Julian Constitutional and Governance Act 2026 · 2026 c. 1 (JCGA 2026)*
 
 > 这是一个人做研究时，让三个 AI 分工协作的制度与配套脚本。借用英国君主立宪的职位名称来划分权责，与任何真实政府或机构无关。
